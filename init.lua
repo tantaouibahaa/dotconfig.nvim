@@ -44,6 +44,13 @@ opt.foldmethod = "expr"
 opt.foldexpr = "v:lua.vim.treesitter.foldexpr()"
 opt.foldlevel = 99
 
+-- colours: computah (colors/computah.lua), light or dark with the terminal, which follows macOS
+vim.cmd.colorscheme("computah")
+vim.api.nvim_create_autocmd("OptionSet", {
+  pattern = "background",
+  callback = function() vim.cmd.colorscheme("computah") end,
+})
+
 -- ── Keymaps ───────────────────────────────────────────────────────────────
 local map = function(mode, lhs, rhs, desc)
   vim.keymap.set(mode, lhs, rhs, { silent = true, desc = desc })
@@ -75,6 +82,18 @@ map("n", "<leader>sh", "<cmd>split<cr>", "Split horizontal")
 map("n", "<leader>sx", "<cmd>close<cr>", "Close split")
 
 map("n", "<leader>d", vim.diagnostic.open_float, "Show diagnostic")
+map("n", "<leader>ih", function() vim.lsp.inlay_hint.enable(not vim.lsp.inlay_hint.is_enabled()) end, "Toggle inlay hints")
+
+-- <leader>A (visual): copy the selection with its file and lines, ready to paste to pi or claude
+map("v", "<leader>A", function()
+  local a, b = vim.fn.line("v"), vim.fn.line(".")
+  if a > b then a, b = b, a end
+  local lines = vim.api.nvim_buf_get_lines(0, a - 1, b, false)
+  local text = string.format("%s:%d-%d\n```%s\n%s\n```", vim.fn.expand("%:."), a, b, vim.bo.filetype, table.concat(lines, "\n"))
+  vim.fn.setreg("+", text)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "n", false)
+  vim.notify("copied " .. (b - a + 1) .. " lines with file:line")
+end, "Copy selection for the agent")
 
 -- ── Diagnostics ───────────────────────────────────────────────────────────
 vim.diagnostic.config({
@@ -104,6 +123,12 @@ vim.api.nvim_create_autocmd("LspAttach", {
     vim.keymap.set("n", "<leader>f", function() vim.lsp.buf.format({ async = true }) end,
       { buffer = buf, desc = "Format file" })
   end,
+})
+
+-- haskell-language-server comes from ghcup (it must match the ghc version), so it's enabled here, not via mason
+vim.lsp.enable("hls")
+vim.lsp.config("rust_analyzer", {
+  settings = { ["rust-analyzer"] = { check = { command = "clippy" } } },
 })
 
 vim.lsp.config("lua_ls", {
@@ -141,21 +166,6 @@ end
 vim.opt.rtp:prepend(lazypath)
 
 require("lazy").setup({
-  -- Theme
-  {
-    "sainnhe/gruvbox-material",
-    priority = 1000,
-    config = function()
-      vim.g.gruvbox_material_background = "hard"
-      vim.g.gruvbox_material_foreground = "mix"
-      vim.g.gruvbox_material_better_performance = 1
-      vim.g.gruvbox_material_enable_bold = 1
-      vim.g.gruvbox_material_enable_italic = 1
-      vim.cmd.colorscheme("gruvbox-material")
-      vim.api.nvim_set_hl(0, "CursorLineNr", { fg = "#fabd2f", bold = true })
-    end,
-  },
-
   -- Syntax highlighting & indentation
   {
     "nvim-treesitter/nvim-treesitter",
@@ -166,8 +176,9 @@ require("lazy").setup({
       -- Parsers are compiled with the tree-sitter CLI (brew install tree-sitter-cli)
       if vim.fn.executable("tree-sitter") == 1 then
         require("nvim-treesitter").install({
-          "lua", "vim", "vimdoc", "markdown", "python", "javascript",
-          "typescript", "tsx", "json", "bash", "go", "rust",
+          "lua", "vim", "vimdoc", "markdown", "markdown_inline", "python", "javascript",
+          "typescript", "tsx", "json", "bash", "go", "rust", "c", "cpp", "haskell",
+          "typst", "toml", "yaml", "latex", "sql", "make", "dockerfile",
         })
       end
       vim.api.nvim_create_autocmd("FileType", {
@@ -187,20 +198,69 @@ require("lazy").setup({
       { "mason-org/mason.nvim", opts = {} },
       "neovim/nvim-lspconfig",
     },
-    opts = { ensure_installed = { "lua_ls" } },
+    opts = {
+      -- ts, python, go, rust, c, typst, lua. they turn on by themselves when you open a file
+      ensure_installed = { "vtsls", "basedpyright", "ruff", "gopls", "rust_analyzer", "clangd", "tinymist", "lua_ls" },
+    },
   },
 
-  -- Completion: <C-space> open, <C-n>/<C-p> select, <C-y> accept, <C-e> close
+  -- Completion: shows as you type. <Tab> or <C-y> accept, <C-n>/<C-p> select, <C-space> open, <C-e> close
   {
     "saghen/blink.cmp",
     version = "1.*",
     event = "InsertEnter",
+    dependencies = { "rafamadriz/friendly-snippets" },
     opts = {
-      keymap = { preset = "default" },
-      completion = { documentation = { auto_show = true } },
+      keymap = {
+        preset = "default",
+        ["<Tab>"] = { "select_and_accept", "snippet_forward", "fallback" },
+        ["<S-Tab>"] = { "snippet_backward", "fallback" },
+      },
+      completion = {
+        documentation = { auto_show = true, auto_show_delay_ms = 150 },
+        ghost_text = { enabled = true },
+        menu = { draw = { columns = { { "label", "label_description", gap = 1 }, { "kind" } } } },
+      },
       signature = { enabled = true },
+      sources = { default = { "lsp", "path", "snippets", "buffer" } },
     },
   },
+
+  -- Format on save (falls back to the language server when there's no formatter)
+  {
+    "stevearc/conform.nvim",
+    event = "BufWritePre",
+    opts = {
+      formatters_by_ft = {
+        python = { "ruff_organize_imports", "ruff_format" },
+        go = { "gofmt" },
+        rust = { "rustfmt" },
+      },
+      default_format_opts = { lsp_format = "fallback" },
+      format_on_save = { timeout_ms = 1500 },
+    },
+  },
+
+  -- Lean 4: infoview with the goals; type \to for →, \N for ℕ and the rest
+  {
+    "Julian/lean.nvim",
+    event = { "BufReadPre *.lean", "BufNewFile *.lean" },
+    dependencies = { "nvim-lua/plenary.nvim" },
+    opts = { mappings = true },
+  },
+
+  -- Typst: <leader>tp opens a live preview in the browser
+  {
+    "chomosuke/typst-preview.nvim",
+    ft = "typst",
+    version = "1.*",
+    opts = {},
+    keys = { { "<leader>tp", "<cmd>TypstPreviewToggle<cr>", desc = "Typst preview" } },
+  },
+
+  -- TODO / FIXME / NOTE stand out; the function you're in stays pinned at the top
+  { "folke/todo-comments.nvim", event = "VeryLazy", dependencies = { "nvim-lua/plenary.nvim" }, opts = { signs = false } },
+  { "nvim-treesitter/nvim-treesitter-context", event = "VeryLazy", opts = { max_lines = 3 } },
 
   -- Fuzzy finder
   {
@@ -270,7 +330,11 @@ require("lazy").setup({
       options = { theme = "auto", component_separators = "", section_separators = "" },
       sections = {
         lualine_c = { { "filename", path = 1 } },
-        lualine_x = { "diagnostics", "filetype" },
+        lualine_x = {
+          "diagnostics",
+          { function() return vim.env.MODE or "" end, color = "Function" }, -- learn / work
+          "filetype",
+        },
       },
     },
   },
@@ -281,12 +345,30 @@ require("lazy").setup({
   -- Auto-close brackets and quotes
   { "windwp/nvim-autopairs", event = "InsertEnter", opts = {} },
 
-  -- Floating terminal: <C-\> to toggle
+  -- Floating terminal: <C-\> to toggle. <leader>a: the agent for the mode you're in, on the right
+  -- (learn: pi, the tutor that never writes your code. work: claude)
   {
     "akinsho/toggleterm.nvim",
     version = "*",
-    keys = { { "<C-\\>", desc = "Toggle terminal" } },
-    opts = { open_mapping = [[<C-\>]], direction = "float" },
+    keys = {
+      { "<C-\\>", desc = "Toggle terminal" },
+      {
+        "<leader>a",
+        function()
+          local cmd = vim.env.MODE == "learn" and "pi" or "claude"
+          if not _G._agent_term or _G._agent_term.cmd ~= cmd then
+            _G._agent_term = require("toggleterm.terminal").Terminal:new({ cmd = cmd, direction = "vertical", hidden = true })
+          end
+          _G._agent_term:toggle()
+        end,
+        desc = "Agent (pi when learning, claude when working)",
+      },
+    },
+    opts = {
+      open_mapping = [[<C-\>]],
+      direction = "float",
+      size = function(term) return term.direction == "vertical" and math.floor(vim.o.columns * 0.42) or 15 end,
+    },
   },
 }, {
   change_detection = { notify = false },
